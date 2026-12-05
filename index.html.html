@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consumer Behaviour Analyser</title>
+<style>
+  * { box-sizing: border-box }
+  body { max-width: 850px; margin: auto; padding: 32px 20px; font: 16px/1.5 Arial,sans-serif; color: #203d37 }
+  h1 { font: bold clamp(30px,5vw,46px) Georgia,serif; margin: 0 }
+  h2 { font-size: 20px; margin-bottom: 4px }
+  label { display: block; margin: 12px 0 }
+  button, select, input { font: inherit; padding: 5px; max-width: 100% }
+  button { cursor: pointer }
+  article { border-top: 1px solid #bdcfc8; padding: 10px 0 }
+  #error { color: #922519 }
+  .present article { padding: 45px 0; font-size: 26px }
+  .present h2 { font-size: 30px }
+  @media print { .controls, #error { display: none } article { break-inside: avoid } }
+</style>
+<h1>Consumer Behaviour Analyser</h1>
+<div id="setup" class="controls">
+  <p>Choose a CSV with column headings and one response per row, or try the example.</p>
+  <input id="file" type="file" accept=".csv,text/csv" aria-label="Survey CSV">
+  <button id="example">Try example</button>
+  <p id="error" role="alert"></p>
+  <div id="settings" hidden>
+    <label>Filter by <select id="group"></select> <select id="value" aria-label="Group value"></select></label>
+    <details><summary>Choose report questions</summary><div id="questions"></div></details>
+  </div>
+</div>
+<main id="report" hidden>
+  <h2 id="source"></h2><p id="base"></p>
+  <div id="findings"></div>
+  <div class="controls">
+    <button id="print">Print / save PDF</button> <button id="present">Present</button>
+    <button id="back" hidden>Previous</button> <button id="next" hidden>Next</button>
+  </div>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+let headers = [], rows = [], slide = -1;
+
+// A quoted CSV cell can contain commas, line breaks or doubled quotation marks.
+function readCSV(text) {
+  const table = [];
+  let row = [], cell = '', quoted = false;
+  text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      if (quoted && text[i + 1] === '"') { cell += '"'; i++; }
+      else quoted = !quoted;
+    } else if (!quoted && (c === ',' || c === '\n')) {
+      row.push(cell.trim()); cell = '';
+      if (c === '\n') { if (row.some(Boolean)) table.push(row); row = []; }
+    } else cell += c;
+  }
+  if (quoted) throw Error('Check the quotation marks in the CSV.');
+  row.push(cell.trim());
+  if (row.some(Boolean)) table.push(row);
+  return table;
+}
+
+function load(text, name) {
+  const [names, ...data] = readCSV(text);
+  if (!data.length) throw Error('Include a header row and at least one response.');
+  if (names.some(n => !n) || new Set(names).size !== names.length)
+    throw Error('Give every column a different, non-empty heading.');
+  if (data.some(row => row.length !== names.length))
+    throw Error('Each row needs the same number of cells as the header. Use a comma-separated CSV.');
+
+  headers = names; rows = data; slide = -1;
+  byId('source').textContent = name;
+  byId('group').replaceChildren(new Option('All responses', ''));
+  byId('questions').replaceChildren();
+  headers.forEach((name, i) => {
+    byId('group').add(new Option(name, i));
+    const box = document.createElement('input');
+    box.type = 'checkbox'; box.value = i;
+    box.checked = !/\b(id|name|email|phone|timestamp)\b/i.test(name);
+    box.onchange = render;
+    const label = document.createElement('label');
+    label.append(box, ' ' + name); byId('questions').append(label);
+  });
+  byId('settings').hidden = byId('report').hidden = false;
+  byId('error').textContent = '';
+  changeGroup();
+}
+
+function changeGroup() {
+  const field = byId('group').value, menu = byId('value');
+  menu.replaceChildren(new Option('All values', ''));
+  menu.hidden = field === '';
+  if (!menu.hidden) {
+    const values = new Set(rows.map(row => row[field]).filter(Boolean));
+    for (const value of [...values].sort()) menu.add(new Option(value, value));
+  }
+  render();
+}
+
+// Summarise each selected question using only the current group's answers.
+function summarise(question, answers) {
+  if (!answers.length) return 'No answers in this selection.';
+  const counts = new Map();
+  const multi = /select up to|multi.select|choose all/i.test(question);
+  for (const answer of answers) {
+    const choices = multi ? answer.split(';') : [answer];
+    for (const item of new Set(choices.map(s => s.trim()).filter(Boolean)))
+      counts.set(item, (counts.get(item) || 0) + 1);
+  }
+  const ranked = [...counts].sort((a,b) => b[1] - a[1]);
+  if (!ranked.length) return 'No selections recorded.';
+  const highest = ranked[0][1], leaders = ranked.filter(item => item[1] === highest);
+  let result;
+  if (leaders.length === ranked.length && ranked.length > 1)
+    result = 'All ' + ranked.length + ' answers occurred equally often (' + highest + ' each).';
+  else {
+    const labels = leaders.slice(0,3).map(item => item[0]).join(', ');
+    const extra = leaders.length > 3 ? ' and ' + (leaders.length - 3) + ' more' : '';
+    result = (leaders.length === 1 ? 'Most common: ' : 'Joint leaders: ') + labels + extra +
+      ' — ' + highest + ' of ' + answers.length + ' (' + (100 * highest / answers.length).toFixed(1) + '%)' +
+      (leaders.length > 1 ? ' each.' : '.');
+  }
+  if (/purchas|bought|buy/i.test(question) && answers.every(a => /^(yes\b|no\b|never$|not sure$|unsure$)/i.test(a))) {
+    const yes = answers.filter(a => /^yes\b/i.test(a)).length;
+    result = yes + ' of ' + answers.length + ' (' + (100 * yes / answers.length).toFixed(1) + '%) answered yes. ' + result;
+  }
+  return result;
+}
+
+function render() {
+  const field = byId('group').value, value = byId('value').value;
+  const selected = rows.filter(row => !value || row[field] === value);
+  byId('base').textContent = (value ? headers[field] + ' · ' + value : 'All responses') +
+    ' | ' + selected.length + ' of ' + rows.length + ' respondents';
+  const findings = byId('findings');
+  findings.replaceChildren();
+  for (const box of byId('questions').querySelectorAll(':checked')) {
+    const i = box.value, answers = selected.map(row => row[i]).filter(Boolean);
+    const article = document.createElement('article'), title = document.createElement('h2');
+    title.textContent = headers[i];
+    const body = document.createElement('p');
+    body.textContent = summarise(headers[i], answers);
+    if (answers.length < selected.length) body.textContent += ' Blank responses: ' + (selected.length - answers.length) + '.';
+    article.append(title, body); findings.append(article);
+  }
+  byId('present').disabled = byId('print').disabled = !findings.children.length;
+  if (!findings.children.length) findings.textContent = 'Choose at least one report question above.';
+  showSlide(-1);
+}
+
+function showSlide(index) {
+  slide = index;
+  const cards = [...byId('findings').children], presenting = index >= 0;
+  cards.forEach((card, i) => card.hidden = presenting && i !== index);
+  document.body.classList.toggle('present', presenting);
+  byId('setup').hidden = byId('print').hidden = presenting;
+  byId('present').textContent = presenting ? 'Back to report' : 'Present';
+  byId('back').hidden = byId('next').hidden = !presenting;
+  byId('back').disabled = index <= 0; byId('next').disabled = index >= cards.length - 1;
+}
+
+byId('file').onchange = async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try {
+    const bytes = await file.arrayBuffer();
+    let text;
+    try { text = new TextDecoder('utf-8', {fatal:true}).decode(bytes); }
+    catch { text = new TextDecoder('windows-1252').decode(bytes); }
+    load(text, file.name);
+  } catch (error) {
+    byId('settings').hidden = byId('report').hidden = true;
+    byId('error').textContent = error.message;
+  }
+};
+byId('group').onchange = changeGroup;
+byId('value').onchange = render;
+byId('present').onclick = () => showSlide(slide < 0 ? 0 : -1);
+byId('back').onclick = () => showSlide(slide - 1);
+byId('next').onclick = () => showSlide(slide + 1);
+byId('print').onclick = () => window.print();
+byId('example').onclick = () => {
+  byId('file').value = '';
+  load('Age group,Discovery channel,Most influential technique,Purchased because of an ad?\n18–24,Social media,Discount,Yes\n25–34,Search,Reviews,No\n18–24,Social media,Discount,Yes\n25–34,Friends,Reviews,Not sure', 'Example survey · 4 illustrative responses');
+};
+</script></html>
